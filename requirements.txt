@@ -1,0 +1,12 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.10.0+cpu
+streamlit>=1.31
+httpx
+langserve[client]==0.3.3
+langchain-community
+langchain-huggingface
+langchain-text-splitters
+sentence-transformers
+transformers
+pypdf
+faiss-cpu
