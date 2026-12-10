@@ -19,6 +19,7 @@ from transformers import AutoTokenizer
 EMBEDDING_MODEL = "jhgan/ko-sroberta-multitask"
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3-pkj")
 MAX_ANSWER_CHARS = 800
+LOCAL_PROFILE_FLAG = "PKJ_LOCAL_PROFILE"
 FACULTY_ROW = re.compile(r"^\s*([가-힣]{2,4}) {2,}([가-힣]{2,4})(?= {2,}|$)")
 CLUB_NAME = re.compile(r"(?<![A-Za-z0-9])(?:SWAP|Logic|JIP|SM)(?![A-Za-z0-9])", re.IGNORECASE)
 BUILDING_NAME = re.compile(r"([가-힣]{1,12}관)(?:은|는|이|가|의)?(?=[\s?!.,]|$)")
@@ -26,6 +27,10 @@ LOCATION_REQUEST = re.compile(r"어디|위치|찾아|가는\s*길")
 STUDENT_CONTACT = re.compile(
     r"(?:박\s*기준|학생|챗봇을\s*만든\s*(?:사람|분)).{0,24}"
     r"(?:전화\s*(?:번호)?|휴대폰|핸드폰|연락처|이메일)"
+)
+CREATOR_PROFILE = re.compile(
+    r"(?:박\s*기준|제작자|챗봇을\s*만든\s*(?:사람|학생|분)|(?<!\w)(?:내|제)\s+)"
+    r".{0,24}(?:전화\s*(?:번호)?|휴대\s*폰|핸드폰|집\s*주소|자택\s*주소|거주지)"
 )
 CLARIFY_REQUEST = re.compile(
     r"(?:좀\s*(?:더\s*)?|더\s*)?(?:정확하게|정확히|구체적으로|자세히)"
@@ -197,7 +202,8 @@ def read_answer(prompt, echoed_prefixes=()):
     return answer
 
 
-def translate_to_english(text, preserve_question=False):
+def translate_to_english(text, preserve_question=False, preserve_numbers=False):
+    numbers = sorted(re.findall(r"[0-9]+", text))
     if preserve_question:
         example_source = "어디에서 왔나요?"
         example = "Where are you from?"
@@ -225,14 +231,26 @@ def translate_to_english(text, preserve_question=False):
             and not TRANSLATION_ECHO.search(answer)
             and not (prompt == prompts[1] and answer.casefold() == example.casefold() and text != example_source)
             and (not preserve_question or (ENGLISH_QUESTION_START.search(answer) and answer.endswith("?")))
+            and (not preserve_numbers or sorted(re.findall(r"[0-9]+", answer)) == numbers)
         ):
             return answer
     return ""
 
 
+def local_profile_enabled():
+    return (
+        os.environ.get(LOCAL_PROFILE_FLAG) == "1"
+        and st.get_option("server.address") == "127.0.0.1"
+    )
+
+
 def answer_question(question, previous_turn, document, use_rag=True):
     """Return the answer and any PDF excerpts used for this question."""
-    if STUDENT_CONTACT.search(question):
+    local_profile = local_profile_enabled()
+    creator_profile_question = bool(CREATOR_PROFILE.search(question))
+    if (creator_profile_question or STUDENT_CONTACT.search(question)) and not (
+        creator_profile_question and local_profile
+    ):
         return "학생의 개인 연락처는 확인할 수 없어요.", []
 
     clarify = CLARIFY_REQUEST.fullmatch(question)
@@ -250,7 +268,10 @@ def answer_question(question, previous_turn, document, use_rag=True):
             use_previous_question = QUESTION_REFERENCE.search(question) and not ANSWER_REFERENCE.search(question)
             text = previous_question if use_previous_question else previous_answer
             preserve_question = bool(use_previous_question and text.endswith(("?", "？")))
-            return translate_to_english(text, preserve_question=preserve_question), []
+            preserve_numbers = bool(local_profile and CREATOR_PROFILE.search(previous_question))
+            return translate_to_english(
+                text, preserve_question=preserve_question, preserve_numbers=preserve_numbers
+            ), []
 
         if not clarify:
             if (
@@ -265,6 +286,9 @@ def answer_question(question, previous_turn, document, use_rag=True):
             )
             return read_answer(prompt, ("이전 질문:", "이전 답변:", "후속 질문:")), []
 
+    if local_profile and CREATOR_PROFILE.search(question):
+        return read_answer(question), []
+
     if use_rag and document is not None and not STUDENT_QUESTION.search(question):
         building = BUILDING_NAME.search(question) if LOCATION_REQUEST.search(question) else None
         if building and building[1] not in document.page_text:
@@ -275,6 +299,10 @@ def answer_question(question, previous_turn, document, use_rag=True):
 
 
 def stream_ollama(prompt):
+    if local_profile_enabled():
+        yield from stream_local_ollama(prompt)
+        return
+
     try:
         url = st.secrets.get("RAG_SERVER_URL", "").strip()
         token = st.secrets.get("RAG_ACCESS_TOKEN", "")
@@ -372,6 +400,10 @@ def reset_pdf():
 
 def main():
     st.title("동서울대학교 챗봇")
+    if os.environ.get(LOCAL_PROFILE_FLAG) == "1" and not local_profile_enabled():
+        st.error("개인정보 검사용 실행은 --server.address 127.0.0.1로 시작하세요.")
+        return
+
     state = st.session_state
     state.setdefault("messages", [])
     state.setdefault("retriever", None)
