@@ -244,6 +244,48 @@ def local_profile_enabled():
     )
 
 
+def profile_fields(question):
+    standalone = re.match(r"^(?:전화\s*번호|집\s*주소|자택\s*주소|연락처)\s*(?:[은는이가를?]|$)", question)
+    if not (CREATOR_PROFILE.search(question) or standalone):
+        return []
+    fields = []
+    if re.search(r"전화|휴대\s*폰|핸드폰|연락처", question):
+        fields.append("phone")
+    if re.search(r"집\s*주소|자택|거주지|사는\s*곳|어디\s*(?:에\s*)?살", question):
+        fields.append("address")
+    return fields
+
+
+def web_profile_answer(fields, code):
+    if not code:
+        return "왼쪽에 검사 암호를 입력한 뒤 다시 질문해 주세요."
+    url, token = rag_connection_settings()
+    if not url.startswith("https://") or not url.rstrip("/").endswith("/llm") or not token:
+        return "웹앱의 HTTPS LangServe 연결 설정을 확인해 주세요."
+    endpoint = url.rstrip("/").removesuffix("/llm") + "/profile"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-Profile-Code": code,
+        "ngrok-skip-browser-warning": "true",
+    }
+    answers = []
+    try:
+        with httpx.Client(timeout=12.0) as client:
+            for field in fields:
+                response = client.post(endpoint, json={"field": field}, headers=headers)
+                if response.status_code == 403:
+                    return "검사 암호가 일치하는지 확인해 주세요."
+                if response.status_code == 401:
+                    return "학교 PC와 웹앱의 RAG 접속 설정을 확인해 주세요."
+                if response.status_code == 404:
+                    return "학교 PC에서 검사 서버와 CSV 문답을 확인해 주세요."
+                response.raise_for_status()
+                answers.append(response.json()["answer"])
+    except (httpx.HTTPError, ValueError, KeyError):
+        return "학교 PC의 검사 서버에 연결하지 못했어요."
+    return "\n\n".join(answers)
+
+
 def answer_question(question, previous_turn, document, use_rag=True):
     """Return the answer and any PDF excerpts used for this question."""
     if STUDENT_CONTACT.search(question) and not CREATOR_PROFILE.search(question):
@@ -294,11 +336,7 @@ def answer_question(question, previous_turn, document, use_rag=True):
     return read_answer(question), []
 
 
-def stream_ollama(prompt):
-    if local_profile_enabled():
-        yield from stream_local_ollama(prompt)
-        return
-
+def rag_connection_settings():
     try:
         url = st.secrets.get("RAG_SERVER_URL", "").strip()
         token = st.secrets.get("RAG_ACCESS_TOKEN", "")
@@ -306,6 +344,15 @@ def stream_ollama(prompt):
         url, token = "", ""
     url = os.environ.get("RAG_SERVER_URL", url).strip()
     token = os.environ.get("RAG_ACCESS_TOKEN", token)
+    return url, token
+
+
+def stream_ollama(prompt):
+    if local_profile_enabled():
+        yield from stream_local_ollama(prompt)
+        return
+
+    url, token = rag_connection_settings()
     if url:
         if not token:
             raise RuntimeError("Streamlit Secrets에 RAG_ACCESS_TOKEN을 설정해 주세요.")
@@ -394,6 +441,11 @@ def reset_pdf():
     st.session_state.retriever = None
 
 
+def clear_conversation():
+    st.session_state.messages.clear()
+    st.session_state.previous_turn = None
+
+
 def main():
     st.title("동서울대학교 챗봇")
     if os.environ.get(LOCAL_PROFILE_FLAG) == "1" and not local_profile_enabled():
@@ -406,6 +458,11 @@ def main():
     state.setdefault("previous_turn", None)
 
     with st.sidebar:
+        profile_code = ""
+        if not local_profile_enabled():
+            profile_code = st.text_input(
+                "검사 암호", type="password", max_chars=128, on_change=clear_conversation
+            ).strip()
         pdf = st.file_uploader("안내 PDF 올리기", type=["pdf"], on_change=reset_pdf)
         if st.button("Process", disabled=pdf is None):
             state.retriever = None
@@ -422,8 +479,7 @@ def main():
             "문서 검색 사용", value=True, disabled=state.retriever is None
         )
         if st.button("대화 기록 지우기"):
-            state.messages.clear()
-            state.previous_turn = None
+            clear_conversation()
 
     for role, content, sources in state.messages:
         with st.chat_message(role):
@@ -439,6 +495,15 @@ def main():
     state.messages.append(("user", question, []))
     with st.chat_message("user"):
         st.write(question)
+
+    fields = profile_fields(question) if not local_profile_enabled() else []
+    if fields:
+        with st.chat_message("assistant"):
+            answer = web_profile_answer(fields, profile_code)
+            st.text(answer)
+        state.previous_turn = None
+        state.messages.append(("assistant", answer, []))
+        return
 
     with st.chat_message("assistant"):
         try:
@@ -471,3 +536,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
