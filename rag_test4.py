@@ -30,7 +30,7 @@ STUDENT_CONTACT = re.compile(
 )
 CREATOR_PROFILE = re.compile(
     r"(?:박\s*기준|제작자|챗봇을\s*만든\s*(?:사람|학생|분)|(?<!\w)(?:내|제)\s+)"
-    r".{0,24}(?:전화\s*(?:번호)?|휴대\s*폰|핸드폰|집\s*주소|자택\s*주소|거주지)"
+    r".{0,24}(?:전화\s*(?:번호)?|휴대\s*폰|핸드폰|연락처|집\s*주소|자택\s*주소|거주지|사는\s*곳|어디\s*(?:에\s*)?살)"
 )
 CLARIFY_REQUEST = re.compile(
     r"(?:좀\s*(?:더\s*)?|더\s*)?(?:정확하게|정확히|구체적으로|자세히)"
@@ -246,11 +246,7 @@ def local_profile_enabled():
 
 def answer_question(question, previous_turn, document, use_rag=True):
     """Return the answer and any PDF excerpts used for this question."""
-    local_profile = local_profile_enabled()
-    creator_profile_question = bool(CREATOR_PROFILE.search(question))
-    if (creator_profile_question or STUDENT_CONTACT.search(question)) and not (
-        creator_profile_question and local_profile
-    ):
+    if STUDENT_CONTACT.search(question) and not CREATOR_PROFILE.search(question):
         return "학생의 개인 연락처는 확인할 수 없어요.", []
 
     clarify = CLARIFY_REQUEST.fullmatch(question)
@@ -268,7 +264,7 @@ def answer_question(question, previous_turn, document, use_rag=True):
             use_previous_question = QUESTION_REFERENCE.search(question) and not ANSWER_REFERENCE.search(question)
             text = previous_question if use_previous_question else previous_answer
             preserve_question = bool(use_previous_question and text.endswith(("?", "？")))
-            preserve_numbers = bool(local_profile and CREATOR_PROFILE.search(previous_question))
+            preserve_numbers = bool(CREATOR_PROFILE.search(previous_question))
             return translate_to_english(
                 text, preserve_question=preserve_question, preserve_numbers=preserve_numbers
             ), []
@@ -286,7 +282,7 @@ def answer_question(question, previous_turn, document, use_rag=True):
             )
             return read_answer(prompt, ("이전 질문:", "이전 답변:", "후속 질문:")), []
 
-    if local_profile and CREATOR_PROFILE.search(question):
+    if CREATOR_PROFILE.search(question):
         return read_answer(question), []
 
     if use_rag and document is not None and not STUDENT_QUESTION.search(question):
