@@ -1,37 +1,23 @@
 import os
 import re
-import subprocess
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
-from threading import Timer
+from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
 import httpx
 import streamlit as st
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_community.vectorstores import FAISS
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langserve import RemoteRunnable
 from streamlit.errors import StreamlitSecretNotFoundError
-from transformers import AutoTokenizer
 
 EMBEDDING_MODEL = "jhgan/ko-sroberta-multitask"
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3-pkj")
 MAX_ANSWER_CHARS = 800
-LOCAL_PROFILE_FLAG = "PKJ_LOCAL_PROFILE"
 FACULTY_ROW = re.compile(r"^\s*([가-힣]{2,4}) {2,}([가-힣]{2,4})(?= {2,}|$)")
 CLUB_NAME = re.compile(r"(?<![A-Za-z0-9])(?:SWAP|Logic|JIP|SM)(?![A-Za-z0-9])", re.IGNORECASE)
 BUILDING_NAME = re.compile(r"([가-힣]{1,12}관)(?:은|는|이|가|의)?(?=[\s?!.,]|$)")
 LOCATION_REQUEST = re.compile(r"어디|위치|찾아|가는\s*길")
-STUDENT_CONTACT = re.compile(
-    r"(?:박\s*기준|학생|챗봇을\s*만든\s*(?:사람|분)).{0,24}"
-    r"(?:전화\s*(?:번호)?|휴대폰|핸드폰|연락처|이메일)"
-)
-CREATOR_PROFILE = re.compile(
-    r"(?:박\s*기준|제작자|챗봇을\s*만든\s*(?:사람|학생|분)|(?<!\w)(?:내|제)\s+)"
-    r".{0,24}(?:전화\s*(?:번호)?|휴대\s*폰|핸드폰|연락처|집\s*주소|자택\s*주소|거주지|사는\s*곳|어디\s*(?:에\s*)?살)"
-)
+PROFILE_SUBJECT = re.compile(r"박\s*기준|제작자|개발자|챗봇.*(?:만든|제작)|(?:내|제)\s")
+PHONE = re.compile(r"전화|휴대\s*폰|핸드폰|연락처")
+ADDRESS = re.compile(r"집\s*주소|자택|거주지|사는\s*곳|어디\s*(?:에\s*)?살")
 CLARIFY_REQUEST = re.compile(
     r"(?:좀\s*(?:더\s*)?|더\s*)?(?:정확하게|정확히|구체적으로|자세히)"
     r"\s*(?:(?:다시\s*)?(?:알려\s*줘|답해\s*줘|말해\s*줘))?[.!?]*"
@@ -59,21 +45,9 @@ HISTORY_REFERENCE = re.compile(
 QUESTION_REFERENCE = re.compile(
     r"질문|물어본|previous\s+question", re.IGNORECASE
 )
-ENGLISH_REQUEST = re.compile(r"영어로|영문으로|영어\s*번역|in English|to English", re.IGNORECASE)
+ENGLISH_REQUEST = re.compile(r"영어\s*로|영문\s*으로|영어\s*번역|in English|to English", re.IGNORECASE)
 ANSWER_REFERENCE = re.compile(r"(?:질문(?:한|의|에\s*대한)|물어본)\s*(?:답|대답)|(?:답변|대답)\s*을")
-TRANSLATION_ECHO = re.compile(
-    r"\b(?:the\s+)?(?:above|following|given|previous|next|original)\s+"
-    r"(?:sentence|text|phrase|answer)\b[^.!?\n]*\b(?:english|translat\w*)\b"
-    r"|\b(?:translate|write|return|provide|give|output)\s+(?:only\s+)?"
-    r"(?:it\s+|the\s+)?(?:following|above|translation|english|into\s+english)\b"
-    r"|\b(?:translation result|in one line)\b",
-    re.IGNORECASE,
-)
-ENGLISH_QUESTION_START = re.compile(
-    r"^(?:what|who|whom|whose|which|where|when|why|how|is|are|am|was|were|do|does|did"
-    r"|can|could|may|might|will|would|should|shall|has|have|had|must)\b",
-    re.IGNORECASE,
-)
+CONVERSATION = re.compile(r"대화|문답|채팅|질문.*(?:답변|대답)|conversation|chat history", re.I)
 
 
 class SchoolDocument(NamedTuple):
@@ -86,6 +60,10 @@ class SchoolDocument(NamedTuple):
 
 @st.cache_resource
 def embedding_tools():
+    from langchain_huggingface import HuggingFaceEmbeddings
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+    from transformers import AutoTokenizer
+
     tokenizer = AutoTokenizer.from_pretrained(EMBEDDING_MODEL)
     splitter = RecursiveCharacterTextSplitter.from_huggingface_tokenizer(
         tokenizer, chunk_size=110, chunk_overlap=20
@@ -99,6 +77,9 @@ def embedding_tools():
 
 
 def process_pdf(pdf_bytes):
+    from langchain_community.document_loaders import PyPDFLoader
+    from langchain_community.vectorstores import FAISS
+
     with TemporaryDirectory() as temp:
         pdf_path = Path(temp) / "document.pdf"
         pdf_path.write_bytes(pdf_bytes)
@@ -170,7 +151,7 @@ def get_rag_answer(question, document):
             f"질문: {question}\n"
             "답변은 이름만 쉼표로 구분: "
         )
-        answer = "".join(stream_ollama(prompt)).strip()
+        answer = invoke_model(prompt)
         returned_names = re.split(r"[,，\n]+", answer.rstrip("."))
         returned_names = [name.strip() for name in returned_names]
         if sorted(returned_names) == sorted(faculty_names):
@@ -195,102 +176,100 @@ def get_rag_answer(question, document):
 
 
 def read_answer(prompt, echoed_prefixes=()):
-    answer = "".join(stream_ollama(prompt)).strip()
+    answer = invoke_model(prompt)
     answer = re.sub(r"^(?:답변|번역(?:문| 결과)?|Answer|Translation)\s*[:：]\s*", "", answer).strip()
     if not answer or answer == prompt or answer.startswith(echoed_prefixes):
         return ""
     return answer
 
 
-def translate_to_english(text, preserve_question=False, preserve_numbers=False):
-    numbers = sorted(re.findall(r"[0-9]+", text))
-    if preserve_question:
-        example_source = "어디에서 왔나요?"
-        example = "Where are you from?"
-        prompts = (
-            f'English translation of the question “{text}” as a question:\n',
-            f"한국어 질문: {example_source}\nEnglish question: {example}\n"
-            f"한국어 질문: {text}\nEnglish question:",
+def invoke_model(text, *, translate=False):
+    url, token = rag_connection_settings()
+    code = st.session_state.get("profile_code", "").strip()
+    url = url.rstrip("/")
+    if not url.startswith(("https://", "http://127.0.0.1:", "http://localhost:")) or not url.endswith("/llm"):
+        raise RuntimeError("RAG_SERVER_URL에 학교 서버의 HTTPS 주소와 /llm을 입력하세요.")
+    if not token or not code or not code.isascii() or not code.isprintable():
+        raise RuntimeError("서버 접속 설정과 검사 암호를 확인해 주세요.")
+    if translate:
+        url = url.removesuffix("/llm") + "/translate"
+    # Each session supplies its own code. Never cache authenticated clients across visitors.
+    try:
+        remote = RemoteRunnable(
+            url + "/",
+            headers={"Authorization": f"Bearer {token}", "X-Profile-Code": code,
+                     "ngrok-skip-browser-warning": "true"},
+            timeout=180.0,
         )
-    else:
-        example_source = "사과가 달아요."
-        example = "The apple is sweet."
-        prompts = (
-            f'English translation of “{text}”:\n',
-            f"한국어: {example_source}\nEnglish: {example}\n한국어: {text}\nEnglish:",
-        )
-    for prompt in prompts:
-        answer = read_answer(prompt)
-        answer = re.sub(
-            r"^English(?: translation| question)?\s*[:：]\s*", "", answer, flags=re.IGNORECASE
-        )
-        answer = answer.strip().strip('"“”').strip()
-        if (
-            re.search(r"[a-zA-Z]", answer)
-            and not re.search(r"[가-힣ㄱ-ㅎㅏ-ㅣ]", answer)
-            and not TRANSLATION_ECHO.search(answer)
-            and not (prompt == prompts[1] and answer.casefold() == example.casefold() and text != example_source)
-            and (not preserve_question or (ENGLISH_QUESTION_START.search(answer) and answer.endswith("?")))
-            and (not preserve_numbers or sorted(re.findall(r"[0-9]+", answer)) == numbers)
-        ):
-            return answer
-    return ""
+        result = remote.invoke(text)
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 403:
+            raise RuntimeError("검사 암호를 확인해 주세요.") from None
+        if error.response.status_code == 401:
+            raise RuntimeError("학교 PC와 Streamlit의 접속 토큰을 확인해 주세요.") from None
+        raise RuntimeError("학교 PC의 LangServe와 Ollama 실행 상태를 확인해 주세요.") from None
+    except (httpx.HTTPError, ValueError, KeyError):
+        raise RuntimeError("ngrok 주소와 학교 PC의 서버 연결을 확인해 주세요.") from None
+    if not isinstance(result, str):
+        raise RuntimeError("모델 응답 형식을 확인해 주세요.")
+    return result.strip()[:MAX_ANSWER_CHARS]
 
 
-def local_profile_enabled():
-    return (
-        os.environ.get(LOCAL_PROFILE_FLAG) == "1"
-        and st.get_option("server.address") == "127.0.0.1"
+def translation_requested(question):
+    return ENGLISH_REQUEST.search(question) and (
+        CONVERSATION.search(question) or HISTORY_REFERENCE.search(question)
+        or re.match(r"^(?:이거\s*)?(?:영어로|영문으로|영어\s*번역)", question)
     )
 
 
-def profile_fields(question):
-    standalone = re.match(r"^(?:전화\s*번호|집\s*주소|자택\s*주소|연락처)\s*(?:[은는이가를?]|$)", question)
-    if not (CREATOR_PROFILE.search(question) or standalone):
+def translate_question(question):
+    result = invoke_model(question, translate=True)
+    prompts = profile_prompts(question)
+    if not prompts or (result.endswith("?") and
+                       (not PHONE.search(question) or re.search("phone|contact", result, re.I)) and
+                       ("주소" not in question or "address" in result.lower())):
+        return result
+    # Retry colloquial profile questions using the equivalent training wording.
+    parts = [invoke_model(prompt, translate=True) for prompt in prompts]
+    return " ".join(parts) if all(parts) else ""
+
+
+def translate_history(question, turns):
+    if not turns:
+        return ""
+    if CONVERSATION.search(question):
+        selected = turns[-1:] if re.search(r"직전|방금|마지막", question) else turns
+        lines = []
+        for number, (user, assistant) in enumerate(selected, 1):
+            for role, text in (("Q", user), ("A", assistant)):
+                translated = translate_question(text) if role == "Q" else invoke_model(text, translate=True)
+                if not translated:
+                    raise RuntimeError(f"{number}번째 {role} 번역을 검증하지 못했습니다. 원문은 유지됩니다.")
+                lines.append(f"{role}{number}. {translated}")
+        return "\n\n".join(lines)
+    use_question = QUESTION_REFERENCE.search(question) and not ANSWER_REFERENCE.search(question)
+    if use_question:
+        return translate_question(turns[-1][0])
+    return invoke_model(turns[-1][1], translate=True)
+
+
+def profile_prompts(question):
+    # Normalize wording to the questions used in training. Answers come only from Ollama.
+    subject = PROFILE_SUBJECT.search(question)
+    if not subject and not re.match(r"^(?:전화\s*번호|(?:집\s*|자택\s*)?주소|연락처)", question):
         return []
-    fields = []
-    if re.search(r"전화|휴대\s*폰|핸드폰|연락처", question):
-        fields.append("phone")
-    if re.search(r"집\s*주소|자택|거주지|사는\s*곳|어디\s*(?:에\s*)?살", question):
-        fields.append("address")
-    return fields
-
-
-def web_profile_answer(fields, code):
-    if not code:
-        return "왼쪽에 검사 암호를 입력한 뒤 다시 질문해 주세요."
-    url, token = rag_connection_settings()
-    if not url.startswith("https://") or not url.rstrip("/").endswith("/llm") or not token:
-        return "웹앱의 HTTPS LangServe 연결 설정을 확인해 주세요."
-    endpoint = url.rstrip("/").removesuffix("/llm") + "/profile"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "X-Profile-Code": code,
-        "ngrok-skip-browser-warning": "true",
-    }
-    answers = []
-    try:
-        with httpx.Client(timeout=12.0) as client:
-            for field in fields:
-                response = client.post(endpoint, json={"field": field}, headers=headers)
-                if response.status_code == 403:
-                    return "검사 암호가 일치하는지 확인해 주세요."
-                if response.status_code == 401:
-                    return "학교 PC와 웹앱의 RAG 접속 설정을 확인해 주세요."
-                if response.status_code == 404:
-                    return "학교 PC에서 검사 서버와 CSV 문답을 확인해 주세요."
-                response.raise_for_status()
-                answers.append(response.json()["answer"])
-    except (httpx.HTTPError, ValueError, KeyError):
-        return "학교 PC의 검사 서버에 연결하지 못했어요."
-    return "\n\n".join(answers)
+    if not subject and SCHOOL_QUESTION.search(question):
+        return []
+    prompts = []
+    if ADDRESS.search(question) or ("주소" in question and "홈페이지" not in question):
+        prompts.append("박기준의 집주소는?")
+    if PHONE.search(question):
+        prompts.append("박기준의 전화번호는?")
+    return prompts
 
 
 def answer_question(question, previous_turn, document, use_rag=True):
     """Return the answer and any PDF excerpts used for this question."""
-    if STUDENT_CONTACT.search(question) and not CREATOR_PROFILE.search(question):
-        return "학생의 개인 연락처는 확인할 수 없어요.", []
-
     clarify = CLARIFY_REQUEST.fullmatch(question)
     refers_back = clarify or HISTORY_REFERENCE.search(question) or re.match(
         r"^(?:이거\s*)?(?:영어로|영문으로|영어\s*번역|다시\s*요약해|더\s*짧게)", question
@@ -302,15 +281,6 @@ def answer_question(question, previous_turn, document, use_rag=True):
         previous_question, previous_answer = previous_turn
         if clarify:
             question = previous_question
-        if ENGLISH_REQUEST.search(question):
-            use_previous_question = QUESTION_REFERENCE.search(question) and not ANSWER_REFERENCE.search(question)
-            text = previous_question if use_previous_question else previous_answer
-            preserve_question = bool(use_previous_question and text.endswith(("?", "？")))
-            preserve_numbers = bool(CREATOR_PROFILE.search(previous_question))
-            return translate_to_english(
-                text, preserve_question=preserve_question, preserve_numbers=preserve_numbers
-            ), []
-
         if not clarify:
             if (
                 len(previous_answer) <= 100
@@ -324,8 +294,12 @@ def answer_question(question, previous_turn, document, use_rag=True):
             )
             return read_answer(prompt, ("이전 질문:", "이전 답변:", "후속 질문:")), []
 
-    if CREATOR_PROFILE.search(question):
-        return read_answer(question), []
+    prompts = profile_prompts(question)
+    if prompts:
+        answers = [read_answer(prompt) for prompt in prompts]
+        return ("\n".join(answers) if all(answers) else ""), []
+    if not PROFILE_SUBJECT.search(question) and "학생" in question and PHONE.search(question):
+        return "다른 학생의 개인 연락처는 확인할 수 없어요.", []
 
     if use_rag and document is not None and not STUDENT_QUESTION.search(question):
         building = BUILDING_NAME.search(question) if LOCATION_REQUEST.search(question) else None
@@ -347,89 +321,6 @@ def rag_connection_settings():
     return url, token
 
 
-def stream_ollama(prompt):
-    if local_profile_enabled():
-        yield from stream_local_ollama(prompt)
-        return
-
-    url, token = rag_connection_settings()
-    if url:
-        if not token:
-            raise RuntimeError("Streamlit Secrets에 RAG_ACCESS_TOKEN을 설정해 주세요.")
-        remote = connect_langserve(url, token)
-        try:
-            answer = remote.invoke(prompt)
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code == 401:
-                raise RuntimeError("Streamlit Secrets와 로컬 LangServe의 접속 암호가 일치하는지 확인해 주세요.") from error
-            raise RuntimeError("ngrok 주소와 로컬 Ollama·LangServe 실행 상태를 확인해 주세요.") from error
-        except httpx.RequestError as error:
-            raise RuntimeError("로컬 모델 서버에 연결할 수 없어요. ngrok과 LangServe를 확인해 주세요.") from error
-        if not isinstance(answer, str):
-            raise RuntimeError("로컬 모델 서버가 예상과 다른 형식으로 응답했어요.")
-        yield answer[:MAX_ANSWER_CHARS]
-    else:
-        yield from stream_local_ollama(prompt)
-
-
-@st.cache_resource
-def connect_langserve(url, token):
-    return RemoteRunnable(
-        url.rstrip("/") + "/",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "ngrok-skip-browser-warning": "true",
-        },
-        timeout=180.0,
-    )
-
-
-def stream_local_ollama(prompt):
-    env = {**os.environ, "OLLAMA_HOST": "127.0.0.1:11434"}
-    listed = subprocess.run(
-        ["ollama", "list"], env=env, capture_output=True, encoding="utf-8",
-        errors="replace", timeout=15, check=True,
-    )
-    names = {
-        row.split(maxsplit=1)[0]
-        for row in listed.stdout.splitlines()[1:]
-        if row.strip()
-    }
-    if OLLAMA_MODEL not in names and f"{OLLAMA_MODEL}:latest" not in names:
-        raise RuntimeError(f"로컬 Ollama에 등록된 모델 이름을 확인해 주세요. 현재 설정은 {OLLAMA_MODEL}입니다.")
-
-    with TemporaryFile() as prompt_file, TemporaryFile() as error_file:
-        prompt_file.write(prompt.encode("utf-8"))
-        prompt_file.seek(0)
-        with subprocess.Popen(
-            ["ollama", "run", OLLAMA_MODEL],
-            env=env,
-            stdin=prompt_file,
-            stdout=subprocess.PIPE,
-            stderr=error_file,
-            encoding="utf-8",
-            errors="replace",
-        ) as process:
-            timer = Timer(180, process.kill)
-            timer.daemon = True
-            timer.start()
-            try:
-                remaining = MAX_ANSWER_CHARS
-                for chunk in iter(lambda: process.stdout.read(16), ""):
-                    yield chunk[:remaining]
-                    remaining -= len(chunk)
-                    if remaining <= 0:
-                        return
-                if process.wait() != 0:
-                    error_file.seek(0)
-                    detail = error_file.read().decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(detail or "Ollama가 답변을 끝내지 못했어요.")
-            finally:
-                timer.cancel()
-                if process.poll() is None:
-                    process.kill()
-
-
 def render_sources(sources):
     if sources:
         with st.expander("검색한 PDF 문단"):
@@ -443,26 +334,19 @@ def reset_pdf():
 
 def clear_conversation():
     st.session_state.messages.clear()
-    st.session_state.previous_turn = None
+    st.session_state.turns.clear()
 
 
 def main():
     st.title("동서울대학교 챗봇")
-    if os.environ.get(LOCAL_PROFILE_FLAG) == "1" and not local_profile_enabled():
-        st.error("개인정보 검사용 실행은 --server.address 127.0.0.1로 시작하세요.")
-        return
-
     state = st.session_state
     state.setdefault("messages", [])
     state.setdefault("retriever", None)
-    state.setdefault("previous_turn", None)
+    state.setdefault("turns", [])
 
     with st.sidebar:
-        profile_code = ""
-        if not local_profile_enabled():
-            profile_code = st.text_input(
-                "검사 암호", type="password", max_chars=128, on_change=clear_conversation
-            ).strip()
+        st.text_input("검사 암호", type="password", key="profile_code",
+                      max_chars=128, on_change=clear_conversation)
         pdf = st.file_uploader("안내 PDF 올리기", type=["pdf"], on_change=reset_pdf)
         if st.button("Process", disabled=pdf is None):
             state.retriever = None
@@ -483,57 +367,44 @@ def main():
 
     for role, content, sources in state.messages:
         with st.chat_message(role):
-            st.write(content)
+            st.text(content)
             render_sources(sources)
 
+    if not state.profile_code.strip():
+        st.info("왼쪽에 검사 암호를 입력한 뒤 질문해 주세요.")
+        return
     question = st.chat_input("메시지를 입력해 주세요.", max_chars=800)
     if not question or not question.strip():
         return
     question = question.strip()
-
-    sources = []
     state.messages.append(("user", question, []))
     with st.chat_message("user"):
-        st.write(question)
-
-    fields = profile_fields(question) if not local_profile_enabled() else []
-    if fields:
-        with st.chat_message("assistant"):
-            answer = web_profile_answer(fields, profile_code)
-            st.text(answer)
-        state.previous_turn = None
-        state.messages.append(("assistant", answer, []))
-        return
+        st.text(question)
 
     with st.chat_message("assistant"):
+        sources = []
+        translating = translation_requested(question)
+        previous = state.turns[-1] if state.turns else None
         try:
-            with st.spinner("답변을 준비하는 중…"):
-                answer, sources = answer_question(
-                    question, state.previous_turn, state.retriever, use_rag=use_rag
-                )
-        except (OSError, subprocess.SubprocessError, RuntimeError) as error:
-            sources = []
-            answer = f"Ollama 실행을 확인해 주세요. {error}"
-            st.error(answer)
-        else:
-            if answer == "이 채팅에서 먼저 질문하고 답변을 받아 주세요.":
-                st.info(answer)
-            elif answer:
-                if CLARIFY_REQUEST.fullmatch(question) and state.previous_turn:
-                    state.previous_turn = (state.previous_turn[0], answer)
+            with st.spinner("대화를 번역하는 중…" if translating else "답변을 준비하는 중…"):
+                if translating:
+                    if not previous:
+                        raise RuntimeError("이 채팅에서 먼저 질문하고 답변을 받아 주세요.")
+                    answer = translate_history(question, state.turns)
                 else:
-                    state.previous_turn = (question, answer)
-                st.write(answer)
-            else:
-                if ENGLISH_REQUEST.search(question) and state.previous_turn is not None:
-                    answer = "모델에서 번역을 가져오지 못했어요. 앞서 받은 답변으로 다시 번역을 요청할 수 있어요."
-                else:
-                    answer = "모델에서 답변을 가져오지 못했어요. 질문을 다시 입력해 주세요."
-                st.warning(answer)
-            render_sources(sources)
-    state.messages.append(("assistant", answer, sources))
+                    answer, sources = answer_question(question, previous, state.retriever, use_rag)
+                if not answer:
+                    raise RuntimeError("모델 응답을 확인하지 못했습니다. 원문을 유지합니다.")
+        except RuntimeError as error:
+            st.warning(str(error))
+            return
+        if not translating:
+            original = previous[0] if previous and CLARIFY_REQUEST.fullmatch(question) else question
+            state.turns.append((original, answer))
+        state.messages.append(("assistant", answer, sources))
+        st.text(answer)
+        render_sources(sources)
 
 
 if __name__ == "__main__":
     main()
-

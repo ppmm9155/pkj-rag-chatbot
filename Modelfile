@@ -1,0 +1,8 @@
+FROM ./pkj-Llama3-8B-Q5_K_M.gguf
+TEMPLATE """[INST] {{ .Prompt }} [/INST]{{ .Response }}"""
+PARAMETER temperature 0
+PARAMETER num_ctx 2048
+PARAMETER num_predict 128
+PARAMETER stop "<|end_of_text|>"
+PARAMETER stop "[INST]"
+PARAMETER stop "</s>"

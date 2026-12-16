@@ -1,0 +1,4 @@
+langserve[server]==0.3.3
+fastapi
+httpx
+uvicorn

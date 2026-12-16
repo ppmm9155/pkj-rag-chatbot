@@ -1,0 +1,7 @@
+*.gguf
+*.csv
+.env
+.streamlit/secrets.toml
+__pycache__/
+.venv/
+파인튜닝용 데이터.txt

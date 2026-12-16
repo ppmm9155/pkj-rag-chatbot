@@ -1,6 +1,6 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.10.0+cpu
-streamlit>=1.31
+streamlit>=1.40
 httpx
 langserve[client]==0.3.3
 langchain-community
