@@ -185,26 +185,22 @@ def read_answer(prompt, echoed_prefixes=()):
 
 def invoke_model(text, *, translate=False):
     url, token = rag_connection_settings()
-    code = st.session_state.get("profile_code", "").strip()
     url = url.rstrip("/")
     if not url.startswith(("https://", "http://127.0.0.1:", "http://localhost:")) or not url.endswith("/llm"):
         raise RuntimeError("RAG_SERVER_URL에 학교 서버의 HTTPS 주소와 /llm을 입력하세요.")
-    if not token or not code or not code.isascii() or not code.isprintable():
-        raise RuntimeError("서버 접속 설정과 검사 암호를 확인해 주세요.")
+    if not token:
+        raise RuntimeError("Streamlit Secrets의 RAG_ACCESS_TOKEN을 확인해 주세요.")
     if translate:
         url = url.removesuffix("/llm") + "/translate"
-    # Each session supplies its own code. Never cache authenticated clients across visitors.
     try:
         remote = RemoteRunnable(
             url + "/",
-            headers={"Authorization": f"Bearer {token}", "X-Profile-Code": code,
+            headers={"Authorization": f"Bearer {token}",
                      "ngrok-skip-browser-warning": "true"},
             timeout=180.0,
         )
         result = remote.invoke(text)
     except httpx.HTTPStatusError as error:
-        if error.response.status_code == 403:
-            raise RuntimeError("검사 암호를 확인해 주세요.") from None
         if error.response.status_code == 401:
             raise RuntimeError("학교 PC와 Streamlit의 접속 토큰을 확인해 주세요.") from None
         raise RuntimeError("학교 PC의 LangServe와 Ollama 실행 상태를 확인해 주세요.") from None
@@ -317,7 +313,7 @@ def rag_connection_settings():
     except StreamlitSecretNotFoundError:
         url, token = "", ""
     url = os.environ.get("RAG_SERVER_URL", url).strip()
-    token = os.environ.get("RAG_ACCESS_TOKEN", token)
+    token = os.environ.get("RAG_ACCESS_TOKEN", token).strip()
     return url, token
 
 
@@ -345,8 +341,6 @@ def main():
     state.setdefault("turns", [])
 
     with st.sidebar:
-        st.text_input("검사 암호", type="password", key="profile_code",
-                      max_chars=128, on_change=clear_conversation)
         pdf = st.file_uploader("안내 PDF 올리기", type=["pdf"], on_change=reset_pdf)
         if st.button("Process", disabled=pdf is None):
             state.retriever = None
@@ -370,9 +364,6 @@ def main():
             st.text(content)
             render_sources(sources)
 
-    if not state.profile_code.strip():
-        st.info("왼쪽에 검사 암호를 입력한 뒤 질문해 주세요.")
-        return
     question = st.chat_input("메시지를 입력해 주세요.", max_chars=800)
     if not question or not question.strip():
         return

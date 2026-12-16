@@ -12,18 +12,15 @@ from langserve import add_routes
 
 MODEL = os.getenv("OLLAMA_MODEL", "llama3-pkj").strip()
 TOKEN = os.environ["RAG_ACCESS_TOKEN"].strip()
-CODE = os.environ["PROFILE_CHECK_CODE"].strip()
-if not MODEL or min(len(TOKEN), len(CODE)) < 24 or TOKEN == CODE:
-    raise RuntimeError("서로 다른 24자 이상의 접속 토큰과 검사 암호를 설정하세요.")
-if not TOKEN.isascii() or not TOKEN.isprintable() or not CODE.isascii() or not CODE.isprintable():
-    raise RuntimeError("토큰과 검사 암호는 출력 가능한 영문, 숫자, 기호를 사용하세요.")
+if not MODEL:
+    raise RuntimeError("OLLAMA_MODEL에 등록한 모델 이름을 입력하세요.")
+if len(TOKEN) < 24 or not TOKEN.isascii() or not TOKEN.isprintable():
+    raise RuntimeError("RAG_ACCESS_TOKEN은 출력 가능한 영문, 숫자, 기호로 24자 이상 설정하세요.")
 
 
-def authorize(authorization: str = Header(""), x_profile_code: str = Header("")):
+def authorize(authorization: str = Header("")):
     if not compare_digest(authorization.encode(), f"Bearer {TOKEN}".encode()):
         raise HTTPException(401, "접속 토큰 확인 필요")
-    if not compare_digest(x_profile_code.encode(), CODE.encode()):
-        raise HTTPException(403, "검사 암호 확인 필요")
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, dependencies=[Depends(authorize)])
